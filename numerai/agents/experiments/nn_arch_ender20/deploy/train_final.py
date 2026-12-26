@@ -1,4 +1,4 @@
-"""Train the deployment model on train + validation eras and export plain numpy weights.
+"""Train the deployment model on train + validation dates (data v6.0) and export plain numpy weights.
 
 Same algorithm as the study's TorchNNRegressor (wide MLP, per-era correlation loss with an
 optional benchmark penalty, AdamW + warm-up/cosine), but with the training amount fixed in
@@ -22,34 +22,44 @@ import pyarrow.parquet as pq
 import torch
 
 HERE = Path(__file__).parent
-DATA = HERE.parents[3] / "v5.3"
+DATA = HERE.parents[4] / "v6.0"
 
 p = argparse.ArgumentParser()
 p.add_argument("--penalty", type=float, default=0.3, help="benchmark penalty λ (0 = plain correlation loss)")
-p.add_argument("--benchmark", default="v53_lgbm_ender60")
-p.add_argument("--steps", type=int, default=350, help="optimizer steps (each = ERAS_PER_BATCH eras)")
+p.add_argument("--benchmark", default="lgbm_jupiter_60")
+p.add_argument("--steps", type=int, default=350, help="optimizer steps (each = ERAS_PER_BATCH dates)")
 p.add_argument("--seeds", type=int, default=3)
-p.add_argument("--era-stride", type=int, default=2, help="use every Nth era (memory)")
+p.add_argument("--era-stride", type=int, default=2, help="use every Nth date (memory)")
 args = p.parse_args()
 
 HIDDEN, DROPOUT, LR, WD, ERAS_PER_BATCH, WARMUP = [1024, 512, 256], 0.2, 2e-3, 1e-5, 4, 0.05
-TARGET = "target"  # == target_ender_60 in v5.3
+TARGET = "target"  # == target_jupiter_60 in v6.0
 DEVICE = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
-features = json.load(open(DATA / "features.json"))["feature_sets"]["medium"]
+# feature_country is text; the network uses the numeric (0..4) medium features only.
+features = [f for f in json.load(open(DATA / "features.json"))["feature_sets"]["medium"] if f != "feature_country"]
 
-# --- data: every Nth era of train + validation, newest era always included -----------------
-eras = sorted(set(pq.read_table(DATA / "full.parquet", columns=["era"])["era"].to_pylist()), key=int)
-keep = eras[::-1][::args.era_stride][::-1]
+# --- data: every Nth date of train + validation, newest date always included ---------------
+KEY = ["numerai_ticker", "date"]
+SOURCES = [("train", None), ("validation", pc.field("data_type") == "validation")]
+dates = set()
+for name, filt in SOURCES:
+    dates |= set(pq.read_table(DATA / f"{name}.parquet", columns=["date"], filters=filt)["date"].to_pylist())
+dates = sorted(dates)
+keep = dates[::-1][::args.era_stride][::-1]
 t0 = time.time()
-tbl = pq.read_table(DATA / "full.parquet", columns=["id", "era", TARGET] + features,
-                    filters=pc.field("era").isin(keep))
-df = tbl.to_pandas()
-del tbl
-df = df.dropna(subset=[TARGET])
-bench = pd.read_parquet(DATA / "full_benchmark_models.parquet", columns=[args.benchmark])
-df[args.benchmark] = bench[args.benchmark].reindex(df["id"].to_numpy()).to_numpy()
+frames = []
+for name, filt in SOURCES:
+    cond = pc.field("date").isin(keep) if filt is None else filt & pc.field("date").isin(keep)
+    part = pq.read_table(DATA / f"{name}.parquet", columns=KEY + [TARGET] + features, filters=cond).to_pandas()
+    bench = pd.read_parquet(DATA / f"{name}_benchmark_models.parquet", columns=KEY + [args.benchmark])
+    frames.append(part.merge(bench, on=KEY, how="left", validate="one_to_one"))
+    del part, bench
+df = pd.concat(frames, ignore_index=True)
+del frames
+df = df.dropna(subset=[TARGET]).rename(columns={"date": "era"})
 df = df.sort_values("era", kind="stable")
-print(f"data: {len(df):,} rows, {df.era.nunique()} eras ({df.era.iloc[0]}..{df.era.iloc[-1]}), "
+print(f"data: {len(df):,} rows, {df.era.nunique()} dates ({df.era.iloc[0]}..{df.era.iloc[-1]}), "
+      f"benchmark coverage {df[args.benchmark].notna().mean():.0%}, "
       f"loaded in {time.time() - t0:.0f}s, device {DEVICE}", flush=True)
 
 x = torch.from_numpy(df[features].to_numpy(dtype=np.int8)).to(DEVICE)
@@ -116,10 +126,10 @@ np.savez(HERE / "model_weights.npz", **arrays)
 commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
                         cwd=HERE).stdout.strip()
 meta = {
-    "features": features, "input_scaling": "(x - 2) / 2, missing -> 2", "activation": "silu",
+    "features": features, "input_scaling": "(x - 2) / 2, missing -> 2", "benchmark": args.benchmark, "penalty": args.penalty, "activation": "silu",
     "hidden": HIDDEN, "seeds": args.seeds, "n_layers": len(HIDDEN) + 1,
     "loss": "per-era corr" + (f" + {args.penalty} * corr(pred, {args.benchmark})^2" if args.penalty else ""),
-    "target": "target (== target_ender_60)", "steps": args.steps, "eras_per_batch": ERAS_PER_BATCH,
+    "target": "target (== target_jupiter_60)", "data_version": "v6.0", "steps": args.steps, "eras_per_batch": ERAS_PER_BATCH,
     "lr": LR, "dropout": DROPOUT, "weight_decay": WD,
     "train_eras": {"first": train_eras[0], "last": train_eras[1], "count": train_eras[2], "stride": args.era_stride},
     "git_commit": commit, "trained_at": time.strftime("%Y-%m-%d %H:%M"),

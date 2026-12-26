@@ -19,7 +19,7 @@ OUT = HERE.parents[3] / "nn_ender20.pkl"
 p = argparse.ArgumentParser()
 p.add_argument("--blend-weight", type=float, default=0.0,
                help="weight on the benchmark's live ranks (0 = pure NN)")
-p.add_argument("--blend-benchmark", default="v53_lgbm_ender60")
+p.add_argument("--blend-benchmark", default="lgbm_jupiter_60")
 args = p.parse_args()
 
 assert sys.version_info[:2] == (3, 12), f"build with Python 3.12, not {sys.version}"
@@ -58,7 +58,11 @@ def make_predict(features, networks, blend_weight, blend_benchmark):
         if not np.isfinite(raw).all():
             raise ValueError("non-finite network output")
         score = pd.Series(raw / len(mats), index=live_features.index)
-        group = live_features["era"] if "era" in live_features.columns else None
+        group = None
+        for col in ("date", "era"):
+            if col in live_features.columns:
+                group = live_features[col]
+                break
 
         def rank(s):
             return s.groupby(group).rank(pct=True) if group is not None else s.rank(pct=True)
